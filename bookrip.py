@@ -491,123 +491,144 @@ async def execute_bookrip(args: Dict[str, Any], api: Any) -> Dict[str, Any]:
     ai_ocr_engine = str(args.get("ai_ocr_engine") or api.get_config("ai_ocr_engine", "openai_vision") or "openai_vision").strip().lower()
     pdf_dpi = int(api.get_config("pdf_dpi", 200) or 200)
 
+    tiny_model_lbl = str(api.get_config("tiny_checker_model", "qwen2.5:1.5b") or "tiny-model").strip()
     api.emit_chat(
-        f"[dim][BookRip] mode={effective_mode} · non_ai={non_ai_engine} · ai={ai_ocr_engine} · input={target.name}[/]"
+        f"[dim]⟳ [BookRip] Starting OCR · mode={effective_mode} · non_ai={non_ai_engine} · ai={ai_ocr_engine} · input={target.name}[/]"
     )
 
     page_results: List[Dict[str, Any]] = []
 
-    with tempfile.TemporaryDirectory(prefix="bookrip_pages_") as tmp_s:
-        tmp_dir = Path(tmp_s)
+    async with api.spinner("BookRip OCR", f"{effective_mode} · {target.name}") as sp:
+        with tempfile.TemporaryDirectory(prefix="bookrip_pages_") as tmp_s:
+            tmp_dir = Path(tmp_s)
 
-        # Direct PDF text/sidecar shortcuts when not needing page images
-        if target.is_file() and target.suffix.lower() == ".pdf" and effective_mode == "non_ai" and non_ai_engine in ("pdftotext", "ocrmypdf"):
-            extracted = (
-                _run_pdftotext(target, pages_spec)
-                if non_ai_engine == "pdftotext"
-                else _run_ocrmypdf_sidecar(target, non_ai_lang, pages_spec)
-            )
-            for pno, txt in extracted:
-                page_results.append(
-                    {
-                        "page": pno,
-                        "text": txt,
-                        "engine": non_ai_engine,
-                        "mistakes_flagged": 0,
-                        "ai_repaired": False,
-                        "checker_source": "",
-                    }
+            # Direct PDF text/sidecar shortcuts when not needing page images
+            if target.is_file() and target.suffix.lower() == ".pdf" and effective_mode == "non_ai" and non_ai_engine in ("pdftotext", "ocrmypdf"):
+                sp.update(verb="BookRip Extracting PDF", label=f"{non_ai_engine} · {target.name}")
+                api.emit_chat(f"[dim]⟳ [BookRip] Extracting PDF text via {non_ai_engine}...[/]")
+                extracted = await asyncio.to_thread(
+                    _run_pdftotext if non_ai_engine == "pdftotext" else _run_ocrmypdf_sidecar,
+                    *( (target, pages_spec) if non_ai_engine == "pdftotext" else (target, non_ai_lang, pages_spec) ),
                 )
-        else:
-            # Build list of (page_num, image_path)
-            page_images: List[Tuple[int, Path]] = []
-            if target.is_dir():
-                imgs = sorted(
-                    (p for p in target.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTS),
-                    key=_natural_sort_key,
-                )
-                if not imgs:
-                    raise ValueError(f"No supported page images found in directory: {target}")
-                chosen = set(_parse_page_spec(pages_spec, len(imgs)))
-                page_images = [(i, p) for i, p in enumerate(imgs, 1) if i in chosen]
-            elif target.suffix.lower() == ".pdf":
-                page_images = _rasterize_pdf(target, pdf_dpi, pages_spec, tmp_dir)
-            elif target.suffix.lower() in IMAGE_EXTS:
-                page_images = [(1, target)]
-            else:
-                raise ValueError(f"Unsupported file type '{target.suffix}'. Expected PDF, image, or directory.")
-
-            for pno, img_path in page_images:
-                if effective_mode == "ai":
-                    api.emit_chat(f"[dim][BookRip] Page {pno}: running AI OCR ({ai_ocr_engine})...[/]")
-                    txt = await _run_ai_ocr_on_image(api, img_path, pno, ai_ocr_engine)
+                for pno, txt in extracted:
                     page_results.append(
                         {
                             "page": pno,
                             "text": txt,
-                            "engine": ai_ocr_engine,
-                            "mistakes_flagged": 0,
-                            "ai_repaired": True,
-                            "checker_source": "",
-                        }
-                    )
-                elif effective_mode == "non_ai":
-                    img_eng = "tesseract" if non_ai_engine in ("pdftotext", "ocrmypdf") else non_ai_engine
-                    api.emit_chat(f"[dim][BookRip] Page {pno}: running regular OCR ({img_eng})...[/]")
-                    txt = _run_non_ai_ocr_on_image(img_path, img_eng, non_ai_lang)
-                    page_results.append(
-                        {
-                            "page": pno,
-                            "text": txt,
-                            "engine": img_eng,
+                            "engine": non_ai_engine,
                             "mistakes_flagged": 0,
                             "ai_repaired": False,
                             "checker_source": "",
                         }
                     )
-                else:
-                    # HYBRID PIPELINE: Regular OCR -> Tiny Model Mistake Finder -> AI OCR Repair
-                    img_eng = "tesseract" if non_ai_engine in ("pdftotext", "ocrmypdf") else non_ai_engine
-                    api.emit_chat(f"[dim][BookRip] Page {pno}: [1/3] regular OCR ({img_eng})...[/]")
-                    draft = _run_non_ai_ocr_on_image(img_path, img_eng, non_ai_lang)
-
-                    api.emit_chat(f"[dim][BookRip] Page {pno}: [2/3] scanning for mistakes with tiny model...[/]")
-                    audit = await _find_ocr_mistakes_with_tiny_model(api, draft, pno)
-                    mistakes = audit.get("mistakes") or []
-                    checker_src = str(audit.get("source") or "tiny_model")
-
-                    final_txt = draft
-                    ai_repaired = False
-                    if audit.get("has_mistakes") and mistakes:
-                        api.emit_chat(
-                            f"[dim][BookRip] Page {pno}: [3/3] {len(mistakes)} possible mistake(s) flagged ({checker_src}) — repairing with AI OCR ({ai_ocr_engine})...[/]"
-                        )
-                        try:
-                            final_txt = await _run_ai_ocr_on_image(
-                                api,
-                                img_path,
-                                pno,
-                                ai_ocr_engine,
-                                draft_text=draft,
-                                flagged_mistakes=mistakes,
-                            )
-                            ai_repaired = True
-                        except Exception as ai_exc:
-                            api.emit_chat(f"[yellow][BookRip] Page {pno}: AI OCR repair failed ({ai_exc}); keeping regular OCR draft.[/]")
-                    else:
-                        api.emit_chat(f"[dim][BookRip] Page {pno}: no OCR mistakes detected ({checker_src}) — skipped AI OCR.[/]")
-
-                    page_results.append(
-                        {
-                            "page": pno,
-                            "text": final_txt,
-                            "engine": f"{img_eng} + {checker_src} -> {ai_ocr_engine}" if ai_repaired else f"{img_eng} (verified clean)",
-                            "mistakes_flagged": len(mistakes),
-                            "ai_repaired": ai_repaired,
-                            "checker_source": checker_src,
-                            "mistakes": mistakes,
-                        }
+                api.emit_chat(f"[green]✓[/] [dim][BookRip] Extracted {len(page_results)} page(s) via {non_ai_engine}.[/]")
+            else:
+                # Build list of (page_num, image_path)
+                page_images: List[Tuple[int, Path]] = []
+                if target.is_dir():
+                    sp.update(verb="BookRip Scanning Folder", label=target.name)
+                    imgs = sorted(
+                        (p for p in target.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTS),
+                        key=_natural_sort_key,
                     )
+                    if not imgs:
+                        raise ValueError(f"No supported page images found in directory: {target}")
+                    chosen = set(_parse_page_spec(pages_spec, len(imgs)))
+                    page_images = [(i, p) for i, p in enumerate(imgs, 1) if i in chosen]
+                elif target.suffix.lower() == ".pdf":
+                    sp.update(verb="BookRip Rasterizing PDF", label=f"{target.name} @ {pdf_dpi} DPI")
+                    api.emit_chat(f"[dim]⟳ [BookRip] Rasterizing PDF pages at {pdf_dpi} DPI...[/]")
+                    page_images = await asyncio.to_thread(_rasterize_pdf, target, pdf_dpi, pages_spec, tmp_dir)
+                    api.emit_chat(f"[green]✓[/] [dim][BookRip] Rendered {len(page_images)} page image(s).[/]")
+                elif target.suffix.lower() in IMAGE_EXTS:
+                    page_images = [(1, target)]
+                else:
+                    raise ValueError(f"Unsupported file type '{target.suffix}'. Expected PDF, image, or directory.")
+
+                total_pages = len(page_images)
+                for p_idx, (pno, img_path) in enumerate(page_images, 1):
+                    pg_tag = f"page {pno} ({p_idx}/{total_pages})"
+                    if effective_mode == "ai":
+                        sp.update(verb="BookRip AI OCR", label=f"{pg_tag} · {ai_ocr_engine}")
+                        api.emit_chat(f"[dim]⟳ [BookRip] Page {pno} ({p_idx}/{total_pages}): running AI OCR ({ai_ocr_engine})...[/]")
+                        txt = await _run_ai_ocr_on_image(api, img_path, pno, ai_ocr_engine)
+                        api.emit_chat(f"[green]✓[/] [dim][BookRip] Page {pno} transcribed via {ai_ocr_engine} ({len(txt)} chars).[/]")
+                        page_results.append(
+                            {
+                                "page": pno,
+                                "text": txt,
+                                "engine": ai_ocr_engine,
+                                "mistakes_flagged": 0,
+                                "ai_repaired": True,
+                                "checker_source": "",
+                            }
+                        )
+                    elif effective_mode == "non_ai":
+                        img_eng = "tesseract" if non_ai_engine in ("pdftotext", "ocrmypdf") else non_ai_engine
+                        sp.update(verb="BookRip Regular OCR", label=f"{pg_tag} · {img_eng}")
+                        api.emit_chat(f"[dim]⟳ [BookRip] Page {pno} ({p_idx}/{total_pages}): running regular OCR ({img_eng})...[/]")
+                        txt = await asyncio.to_thread(_run_non_ai_ocr_on_image, img_path, img_eng, non_ai_lang)
+                        api.emit_chat(f"[green]✓[/] [dim][BookRip] Page {pno} extracted via {img_eng} ({len(txt)} chars).[/]")
+                        page_results.append(
+                            {
+                                "page": pno,
+                                "text": txt,
+                                "engine": img_eng,
+                                "mistakes_flagged": 0,
+                                "ai_repaired": False,
+                                "checker_source": "",
+                            }
+                        )
+                    else:
+                        # HYBRID PIPELINE: Regular OCR -> Tiny Model Mistake Finder -> AI OCR Repair
+                        img_eng = "tesseract" if non_ai_engine in ("pdftotext", "ocrmypdf") else non_ai_engine
+                        sp.update(verb="BookRip [1/3] Regular OCR", label=f"{pg_tag} · {img_eng}")
+                        api.emit_chat(f"[dim]⟳ [BookRip] Page {pno} ({p_idx}/{total_pages}): [1/3] regular OCR ({img_eng})...[/]")
+                        draft = await asyncio.to_thread(_run_non_ai_ocr_on_image, img_path, img_eng, non_ai_lang)
+
+                        sp.update(verb="BookRip [2/3] Checking OCR", label=f"{pg_tag} · {tiny_model_lbl}")
+                        api.emit_chat(f"[dim]⟳ [BookRip] Page {pno} ({p_idx}/{total_pages}): [2/3] scanning for mistakes with tiny model ({tiny_model_lbl})...[/]")
+                        audit = await _find_ocr_mistakes_with_tiny_model(api, draft, pno)
+                        mistakes = audit.get("mistakes") or []
+                        checker_src = str(audit.get("source") or "tiny_model")
+
+                        final_txt = draft
+                        ai_repaired = False
+                        if audit.get("has_mistakes") and mistakes:
+                            sp.update(
+                                verb="BookRip [3/3] AI OCR Repair",
+                                label=f"{pg_tag} · {len(mistakes)} issue(s) · {ai_ocr_engine}",
+                            )
+                            api.emit_chat(
+                                f"[yellow]⚠[/] [dim][BookRip] Page {pno} ({p_idx}/{total_pages}): [3/3] {len(mistakes)} possible mistake(s) flagged ({checker_src}) — repairing with AI OCR ({ai_ocr_engine})...[/]"
+                            )
+                            try:
+                                final_txt = await _run_ai_ocr_on_image(
+                                    api,
+                                    img_path,
+                                    pno,
+                                    ai_ocr_engine,
+                                    draft_text=draft,
+                                    flagged_mistakes=mistakes,
+                                )
+                                ai_repaired = True
+                                api.emit_chat(f"[green]✦[/] [dim][BookRip] Page {pno} repaired via {ai_ocr_engine}.[/]")
+                            except Exception as ai_exc:
+                                api.emit_chat(f"[yellow]⚠ [BookRip] Page {pno}: AI OCR repair failed ({ai_exc}); keeping regular OCR draft.[/]")
+                        else:
+                            api.emit_chat(f"[green]✓[/] [dim][BookRip] Page {pno}: no OCR mistakes detected ({checker_src}) — skipped AI OCR.[/]")
+
+                        page_results.append(
+                            {
+                                "page": pno,
+                                "text": final_txt,
+                                "engine": f"{img_eng} + {checker_src} -> {ai_ocr_engine}" if ai_repaired else f"{img_eng} (verified clean)",
+                                "mistakes_flagged": len(mistakes),
+                                "ai_repaired": ai_repaired,
+                                "checker_source": checker_src,
+                                "mistakes": mistakes,
+                            }
+                        )
 
     elapsed = round(time.time() - t0, 2)
     total_flagged = sum(p["mistakes_flagged"] for p in page_results)
