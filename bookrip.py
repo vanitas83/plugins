@@ -29,7 +29,7 @@ import httpx
 PLUGIN_META = {
     "name": "BookRip OCR",
     "slug": "bookrip",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "author": "Thule Team",
     "description": (
         "Halts AI text generation to extract text from images or PDFs using configurable "
@@ -463,6 +463,93 @@ async def _run_ai_ocr_on_image(
     )
 
 
+class _BookRipSpinner:
+    """Compatible animated spinner + progress bar wrapper: uses api.spinner() when available,
+    or falls back directly to api.cli._start_thinking_spinner() on already-running Thule sessions."""
+
+    def __init__(self, api: Any, verb: str, label: str, progress: Optional[float] = 0.0) -> None:
+        self._api = api
+        self._verb = verb
+        self._label = label
+        self._progress = progress
+        self._inner_ctx: Any = None
+        self._inner_handle: Any = None
+        self._fallback_sid: Optional[int] = None
+
+    async def __aenter__(self) -> "_BookRipSpinner":
+        if hasattr(self._api, "spinner") and callable(self._api.spinner):
+            try:
+                self._inner_ctx = self._api.spinner(
+                    verb=self._verb,
+                    label=self._label,
+                    progress=self._progress,
+                    progress_detail=self._label,
+                )
+            except TypeError:
+                self._inner_ctx = self._api.spinner(verb=self._verb, label=self._label)
+            self._inner_handle = await self._inner_ctx.__aenter__()
+            return self
+        cli = getattr(self._api, "cli", None)
+        if cli is not None and hasattr(cli, "_start_thinking_spinner"):
+            try:
+                self._fallback_sid = cli._start_thinking_spinner(label=self._label, verb=self._verb)
+            except Exception:
+                self._fallback_sid = None
+        return self
+
+    def update(
+        self,
+        *,
+        verb: Optional[str] = None,
+        label: Optional[str] = None,
+        progress: Optional[float] = None,
+        progress_detail: Optional[str] = None,
+    ) -> None:
+        if self._inner_handle is not None:
+            try:
+                self._inner_handle.update(
+                    verb=verb,
+                    label=label,
+                    progress=progress,
+                    progress_detail=progress_detail if progress_detail is not None else label,
+                )
+            except TypeError:
+                self._inner_handle.update(verb=verb, label=label)
+            return
+        cli = getattr(self._api, "cli", None)
+        if self._fallback_sid is not None and cli is not None:
+            try:
+                for entry in getattr(cli, "_active_spinners", []):
+                    if entry.get("id") == self._fallback_sid:
+                        if verb is not None:
+                            entry["verb"] = verb
+                        if label is not None:
+                            entry["label"] = label
+                        if progress is not None:
+                            entry["progress"] = progress
+                        if progress_detail is not None or label is not None:
+                            entry["progress_detail"] = progress_detail if progress_detail is not None else (label or "")
+                        break
+                if hasattr(cli, "_render_active_spinners"):
+                    cli._render_active_spinners()
+            except Exception:
+                pass
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self._inner_ctx is not None:
+            await self._inner_ctx.__aexit__(exc_type, exc, tb)
+            self._inner_ctx = None
+            self._inner_handle = None
+            return
+        cli = getattr(self._api, "cli", None)
+        if self._fallback_sid is not None and cli is not None and hasattr(cli, "_stop_thinking_spinner"):
+            try:
+                await cli._stop_thinking_spinner(self._fallback_sid)
+            except Exception:
+                pass
+            self._fallback_sid = None
+
+
 async def execute_bookrip(args: Dict[str, Any], api: Any) -> Dict[str, Any]:
     """Core BookRip execution pipeline shared by the AI tool, /bookrip command, and workflow step."""
     t0 = time.time()
@@ -498,17 +585,17 @@ async def execute_bookrip(args: Dict[str, Any], api: Any) -> Dict[str, Any]:
 
     page_results: List[Dict[str, Any]] = []
 
-    async with api.spinner("BookRip OCR", f"{effective_mode} · {target.name}") as sp:
+    async with _BookRipSpinner(api, "BookRip OCR", f"{effective_mode} · {target.name}", progress=0.0) as sp:
         with tempfile.TemporaryDirectory(prefix="bookrip_pages_") as tmp_s:
             tmp_dir = Path(tmp_s)
 
             # Direct PDF text/sidecar shortcuts when not needing page images
             if target.is_file() and target.suffix.lower() == ".pdf" and effective_mode == "non_ai" and non_ai_engine in ("pdftotext", "ocrmypdf"):
-                sp.update(verb="BookRip Extracting PDF", label=f"{non_ai_engine} · {target.name}")
+                sp.update(verb="BookRip Extracting PDF", label=f"{non_ai_engine} · {target.name}", progress=0.20)
                 api.emit_chat(f"[dim]⟳ [BookRip] Extracting PDF text via {non_ai_engine}...[/]")
                 extracted = await asyncio.to_thread(
                     _run_pdftotext if non_ai_engine == "pdftotext" else _run_ocrmypdf_sidecar,
-                    *( (target, pages_spec) if non_ai_engine == "pdftotext" else (target, non_ai_lang, pages_spec) ),
+                    *((target, pages_spec) if non_ai_engine == "pdftotext" else (target, non_ai_lang, pages_spec)),
                 )
                 for pno, txt in extracted:
                     page_results.append(
@@ -521,12 +608,14 @@ async def execute_bookrip(args: Dict[str, Any], api: Any) -> Dict[str, Any]:
                             "checker_source": "",
                         }
                     )
+                sp.update(verb="BookRip OCR", label=f"{len(page_results)} page(s) done", progress=1.0)
                 api.emit_chat(f"[green]✓[/] [dim][BookRip] Extracted {len(page_results)} page(s) via {non_ai_engine}.[/]")
             else:
                 # Build list of (page_num, image_path)
                 page_images: List[Tuple[int, Path]] = []
+                base_prog = 0.0
                 if target.is_dir():
-                    sp.update(verb="BookRip Scanning Folder", label=target.name)
+                    sp.update(verb="BookRip Scanning Folder", label=target.name, progress=0.05)
                     imgs = sorted(
                         (p for p in target.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTS),
                         key=_natural_sort_key,
@@ -535,23 +624,36 @@ async def execute_bookrip(args: Dict[str, Any], api: Any) -> Dict[str, Any]:
                         raise ValueError(f"No supported page images found in directory: {target}")
                     chosen = set(_parse_page_spec(pages_spec, len(imgs)))
                     page_images = [(i, p) for i, p in enumerate(imgs, 1) if i in chosen]
+                    base_prog = 0.05
                 elif target.suffix.lower() == ".pdf":
-                    sp.update(verb="BookRip Rasterizing PDF", label=f"{target.name} @ {pdf_dpi} DPI")
+                    sp.update(verb="BookRip Rasterizing PDF", label=f"{target.name} @ {pdf_dpi} DPI", progress=0.05)
                     api.emit_chat(f"[dim]⟳ [BookRip] Rasterizing PDF pages at {pdf_dpi} DPI...[/]")
                     page_images = await asyncio.to_thread(_rasterize_pdf, target, pdf_dpi, pages_spec, tmp_dir)
+                    base_prog = 0.15
+                    sp.update(verb="BookRip OCR", label=f"rendered {len(page_images)} page(s)", progress=base_prog)
                     api.emit_chat(f"[green]✓[/] [dim][BookRip] Rendered {len(page_images)} page image(s).[/]")
                 elif target.suffix.lower() in IMAGE_EXTS:
                     page_images = [(1, target)]
                 else:
                     raise ValueError(f"Unsupported file type '{target.suffix}'. Expected PDF, image, or directory.")
 
-                total_pages = len(page_images)
+                total_pages = max(1, len(page_images))
+                span = 1.0 - base_prog
                 for p_idx, (pno, img_path) in enumerate(page_images, 1):
                     pg_tag = f"page {pno} ({p_idx}/{total_pages})"
                     if effective_mode == "ai":
-                        sp.update(verb="BookRip AI OCR", label=f"{pg_tag} · {ai_ocr_engine}")
+                        sp.update(
+                            verb="BookRip AI OCR",
+                            label=f"{pg_tag} · {ai_ocr_engine}",
+                            progress=base_prog + span * ((p_idx - 1 + 0.15) / total_pages),
+                        )
                         api.emit_chat(f"[dim]⟳ [BookRip] Page {pno} ({p_idx}/{total_pages}): running AI OCR ({ai_ocr_engine})...[/]")
                         txt = await _run_ai_ocr_on_image(api, img_path, pno, ai_ocr_engine)
+                        sp.update(
+                            verb="BookRip AI OCR",
+                            label=f"{pg_tag} done",
+                            progress=base_prog + span * (p_idx / total_pages),
+                        )
                         api.emit_chat(f"[green]✓[/] [dim][BookRip] Page {pno} transcribed via {ai_ocr_engine} ({len(txt)} chars).[/]")
                         page_results.append(
                             {
@@ -565,9 +667,18 @@ async def execute_bookrip(args: Dict[str, Any], api: Any) -> Dict[str, Any]:
                         )
                     elif effective_mode == "non_ai":
                         img_eng = "tesseract" if non_ai_engine in ("pdftotext", "ocrmypdf") else non_ai_engine
-                        sp.update(verb="BookRip Regular OCR", label=f"{pg_tag} · {img_eng}")
+                        sp.update(
+                            verb="BookRip Regular OCR",
+                            label=f"{pg_tag} · {img_eng}",
+                            progress=base_prog + span * ((p_idx - 1 + 0.15) / total_pages),
+                        )
                         api.emit_chat(f"[dim]⟳ [BookRip] Page {pno} ({p_idx}/{total_pages}): running regular OCR ({img_eng})...[/]")
                         txt = await asyncio.to_thread(_run_non_ai_ocr_on_image, img_path, img_eng, non_ai_lang)
+                        sp.update(
+                            verb="BookRip Regular OCR",
+                            label=f"{pg_tag} done",
+                            progress=base_prog + span * (p_idx / total_pages),
+                        )
                         api.emit_chat(f"[green]✓[/] [dim][BookRip] Page {pno} extracted via {img_eng} ({len(txt)} chars).[/]")
                         page_results.append(
                             {
@@ -582,11 +693,19 @@ async def execute_bookrip(args: Dict[str, Any], api: Any) -> Dict[str, Any]:
                     else:
                         # HYBRID PIPELINE: Regular OCR -> Tiny Model Mistake Finder -> AI OCR Repair
                         img_eng = "tesseract" if non_ai_engine in ("pdftotext", "ocrmypdf") else non_ai_engine
-                        sp.update(verb="BookRip [1/3] Regular OCR", label=f"{pg_tag} · {img_eng}")
+                        sp.update(
+                            verb="BookRip [1/3] Regular OCR",
+                            label=f"{pg_tag} · {img_eng}",
+                            progress=base_prog + span * ((p_idx - 1 + 0.15) / total_pages),
+                        )
                         api.emit_chat(f"[dim]⟳ [BookRip] Page {pno} ({p_idx}/{total_pages}): [1/3] regular OCR ({img_eng})...[/]")
                         draft = await asyncio.to_thread(_run_non_ai_ocr_on_image, img_path, img_eng, non_ai_lang)
 
-                        sp.update(verb="BookRip [2/3] Checking OCR", label=f"{pg_tag} · {tiny_model_lbl}")
+                        sp.update(
+                            verb="BookRip [2/3] Checking OCR",
+                            label=f"{pg_tag} · {tiny_model_lbl}",
+                            progress=base_prog + span * ((p_idx - 1 + 0.50) / total_pages),
+                        )
                         api.emit_chat(f"[dim]⟳ [BookRip] Page {pno} ({p_idx}/{total_pages}): [2/3] scanning for mistakes with tiny model ({tiny_model_lbl})...[/]")
                         audit = await _find_ocr_mistakes_with_tiny_model(api, draft, pno)
                         mistakes = audit.get("mistakes") or []
@@ -598,6 +717,7 @@ async def execute_bookrip(args: Dict[str, Any], api: Any) -> Dict[str, Any]:
                             sp.update(
                                 verb="BookRip [3/3] AI OCR Repair",
                                 label=f"{pg_tag} · {len(mistakes)} issue(s) · {ai_ocr_engine}",
+                                progress=base_prog + span * ((p_idx - 1 + 0.80) / total_pages),
                             )
                             api.emit_chat(
                                 f"[yellow]⚠[/] [dim][BookRip] Page {pno} ({p_idx}/{total_pages}): [3/3] {len(mistakes)} possible mistake(s) flagged ({checker_src}) — repairing with AI OCR ({ai_ocr_engine})...[/]"
@@ -618,6 +738,11 @@ async def execute_bookrip(args: Dict[str, Any], api: Any) -> Dict[str, Any]:
                         else:
                             api.emit_chat(f"[green]✓[/] [dim][BookRip] Page {pno}: no OCR mistakes detected ({checker_src}) — skipped AI OCR.[/]")
 
+                        sp.update(
+                            verb="BookRip OCR",
+                            label=f"{pg_tag} done",
+                            progress=base_prog + span * (p_idx / total_pages),
+                        )
                         page_results.append(
                             {
                                 "page": pno,
@@ -682,6 +807,22 @@ async def execute_bookrip(args: Dict[str, Any], api: Any) -> Dict[str, Any]:
     _JOB_HISTORY.insert(0, job_summary)
     del _JOB_HISTORY[20:]
 
+    # Persist latest extracted clean text so downstream plugins (e.g. text_translate) can consume it automatically
+    try:
+        handoff_path = api.data_dir / "last_output.json"
+        handoff_payload = {
+            "text": extracted_text,
+            "source": str(target),
+            "source_name": target.name,
+            "mode": effective_mode,
+            "pages": len(page_results),
+            "saved_to": saved_path_str,
+            "timestamp": time.time(),
+        }
+        handoff_path.write_text(json.dumps(handoff_payload, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
     return {
         "report": markdown_report,
         "text": extracted_text,
@@ -735,9 +876,11 @@ def register(api: Any) -> None:
     api.register_setting(
         "ai_ocr_model",
         "AI OCR Vision Model",
-        setting_type="str",
+        setting_type="model",
         default="",
-        description="Model name for AI Vision OCR (e.g. 'qwen2.5vl:7b', 'allenai/olmOCR-7B', 'mistral-ocr-latest', 'gpt-4o-mini'). Leave blank to use Thule's active model.",
+        description="Select the AI Vision OCR model from the live models list (e.g. 'ollama:qwen2.5vl:7b', 'strata:...', 'gemini:gemini-2.5-flash'). Leave blank to inherit Thule's active model.",
+        base_url_key="ai_ocr_base_url",
+        api_key_key="ai_ocr_api_key",
     )
     api.register_setting(
         "ai_ocr_base_url",
@@ -756,9 +899,11 @@ def register(api: Any) -> None:
     api.register_setting(
         "tiny_checker_model",
         "Tiny Mistake-Finder Model",
-        setting_type="str",
+        setting_type="model",
         default="qwen2.5:1.5b",
-        description="Small fast LLM used in Hybrid mode to inspect regular OCR output and pinpoint likely OCR mistakes before invoking AI OCR.",
+        description="Select a small fast LLM from the live models list to inspect regular OCR output and pinpoint likely OCR mistakes before invoking AI OCR.",
+        base_url_key="tiny_checker_base_url",
+        api_key_key="tiny_checker_api_key",
     )
     api.register_setting(
         "tiny_checker_base_url",
@@ -1003,11 +1148,13 @@ def register(api: Any) -> None:
             "right_blocks": right_blocks,
             "keycaps": [
                 ("↑/↓", "nav"),
-                ("h", "toggle hybrid"),
-                ("m", "cycle mode"),
-                ("e", "cycle non-AI"),
-                ("a", "cycle AI"),
-                ("t", "toggle halt"),
+                ("h", "hybrid"),
+                ("m", "mode"),
+                ("e", "non-AI"),
+                ("a", "AI eng"),
+                ("v", "vision model"),
+                ("c", "checker model"),
+                ("t", "halt"),
             ],
         }
 
@@ -1043,6 +1190,30 @@ def register(api: Any) -> None:
             nv = AI_OCR_ENGINES[(AI_OCR_ENGINES.index(cur) + 1) % len(AI_OCR_ENGINES)] if cur in AI_OCR_ENGINES else "openai_vision"
             plugin_api.set_config("ai_ocr_engine", nv)
             return f"AI OCR Engine: {nv}"
+        elif key in ("v", "V"):
+            cur = str(plugin_api.get_config("ai_ocr_model", "") or "")
+            picked = plugin_api.pick_model(
+                f"Select AI OCR Vision Model (current: {cur or 'inherit active'}):",
+                current_value=cur,
+                base_url=str(plugin_api.get_config("ai_ocr_base_url", "") or ""),
+                api_key=str(plugin_api.get_config("ai_ocr_api_key", "") or ""),
+                allow_inherit=True,
+            )
+            if picked is not None:
+                plugin_api.set_config("ai_ocr_model", picked)
+                return f"AI OCR Vision Model: {picked or '(inherit active)'}"
+        elif key in ("c", "C"):
+            cur = str(plugin_api.get_config("tiny_checker_model", "qwen2.5:1.5b") or "")
+            picked = plugin_api.pick_model(
+                f"Select Tiny Mistake-Finder Model (current: {cur or 'inherit active'}):",
+                current_value=cur,
+                base_url=str(plugin_api.get_config("tiny_checker_base_url", "") or ""),
+                api_key=str(plugin_api.get_config("tiny_checker_api_key", "") or ""),
+                allow_inherit=True,
+            )
+            if picked is not None:
+                plugin_api.set_config("tiny_checker_model", picked)
+                return f"Tiny Mistake-Finder Model: {picked or '(inherit active)'}"
         elif key in ("t", "T"):
             nv = not bool(plugin_api.get_config("halt_ai_generation", True))
             plugin_api.set_config("halt_ai_generation", nv)
